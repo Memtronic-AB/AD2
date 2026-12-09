@@ -124,18 +124,19 @@ class AD2Hardware:
     def open(self):
         c = self.c
         with self.lock:
-            self.dwf.FDwfDeviceOpen(c.c_int(-1), c.byref(self.hdwf))
+            # Same device configuration (3 = 16 kS digital buffers) as the working scripts (AD2.OpenAD2(3))
+            self.dwf.FDwfDeviceConfigOpen(c.c_int(-1), c.c_int(3), c.byref(self.hdwf))
             if self.hdwf.value == 0:
                 raise IOError("Could not open Analog Discovery: " + self._err())
-            # I2C
+            # Digital I/O only changes when FDwfDigitalIOConfigure is called (as in the SDK sample Digital_Spi_I2C.py)
+            self.dwf.FDwfDeviceAutoConfigureSet(self.hdwf, c.c_int(0))
+            self.mode = None
+            # I2C settings
             nak = c.c_int()
             self.dwf.FDwfDigitalI2cRateSet(self.hdwf, c.c_double(I2C_RATE_HZ))
             self.dwf.FDwfDigitalI2cSclSet(self.hdwf, c.c_int(PIN_SCL))
             self.dwf.FDwfDigitalI2cSdaSet(self.hdwf, c.c_int(PIN_SDA))
-            self.dwf.FDwfDigitalI2cClear(self.hdwf, c.byref(nak))
-            if nak.value == 0:
-                raise IOError("I2C bus error - check wiring, board supply and pull-ups")
-            # SPI
+            # SPI settings
             d = self.dwf
             d.FDwfDigitalSpiClockSet(self.hdwf, c.c_int(PIN_SCLK))
             d.FDwfDigitalSpiFrequencySet(self.hdwf, c.c_double(SPI_RATE_HZ))
@@ -146,8 +147,34 @@ class AD2Hardware:
             d.FDwfDigitalSpiModeSet(self.hdwf, c.c_int(0))               # CPOL=0, CPHA=0
             d.FDwfDigitalSpiOrderSet(self.hdwf, c.c_int(1))              # MSB first
             d.FDwfDigitalSpiSelect(self.hdwf, c.c_int(PIN_CS), c.c_int(1))
-            d.FDwfDigitalSpiWriteOne(self.hdwf, c.c_int(1), c.c_int(0), c.c_int(0))  # start driving
             self._spi_pin = PIN_DATA[0]
+            # I2C and SPI share the digital-out engine: switch mode on demand (see _mode_i2c/_mode_spi)
+            self._mode_i2c()
+            self.dwf.FDwfDigitalI2cClear(self.hdwf, c.byref(nak))
+            if nak.value == 0:
+                raise IOError("I2C bus error - SCL/SDA not high. Check wiring, board supply and pull-ups")
+
+    def _mode_i2c(self):
+        """Hold CS high and SCLK low with plain IO, reset the digital-out engine, hand it to I2C."""
+        if self.mode == "i2c":
+            return
+        c, d = self.c, self.dwf
+        d.FDwfDigitalIOOutputEnableSet(self.hdwf, c.c_uint((1 << PIN_CS) | (1 << PIN_SCLK)))
+        d.FDwfDigitalIOOutputSet(self.hdwf, c.c_uint(1 << PIN_CS))
+        d.FDwfDigitalIOConfigure(self.hdwf)
+        d.FDwfDigitalOutReset(self.hdwf)
+        self.mode = "i2c"
+
+    def _mode_spi(self):
+        """Reset the digital-out engine, hand it to SPI and release CS/SCLK from plain IO."""
+        if self.mode == "spi":
+            return
+        c, d = self.c, self.dwf
+        d.FDwfDigitalOutReset(self.hdwf)
+        d.FDwfDigitalSpiWriteOne(self.hdwf, c.c_int(1), c.c_int(0), c.c_int(0))   # start driving clock and data
+        d.FDwfDigitalIOReset(self.hdwf)
+        d.FDwfDigitalIOConfigure(self.hdwf)
+        self.mode = "spi"
 
     def close(self):
         with self.lock:
@@ -157,6 +184,7 @@ class AD2Hardware:
 
     def _i2c_write(self, addr, data):
         c = self.c
+        self._mode_i2c()
         buf = (c.c_ubyte * len(data))(*data)
         nak = c.c_int()
         self.dwf.FDwfDigitalI2cWrite(self.hdwf, c.c_int(addr << 1), buf, c.c_int(len(data)), c.byref(nak))
@@ -166,6 +194,7 @@ class AD2Hardware:
     def _scan_once(self):
         """Return the 7-bit addresses that ACK a one byte write of 0x00 (register pointer / harmless)."""
         c = self.c
+        self._mode_i2c()
         found = []
         buf = (c.c_ubyte * 1)(0)
         for addr in range(0x08, 0x78):
@@ -245,6 +274,7 @@ class AD2Hardware:
     def read_adc(self, ch):
         c = self.c
         with self.lock:
+            self._mode_spi()
             pin = PIN_DATA[ch]
             if pin != self._spi_pin:
                 self.dwf.FDwfDigitalSpiDataSet(self.hdwf, c.c_int(1), c.c_int(pin))
